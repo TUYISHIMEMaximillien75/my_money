@@ -47,9 +47,12 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
       return sendJson(res, 404, { error: 'Wallet transaction not found.' });
     }
 
-    if (existing[0].type !== 'deposit' && existing[0].type !== 'withdraw') {
+    if (
+      existing[0].type === 'daily_budget' ||
+      existing[0].type === 'daily_saving'
+    ) {
       return sendJson(res, 400, {
-        error: 'Automatic daily rollover entries cannot be manually deleted.',
+        error: 'Automatic daily settlement entries cannot be manually deleted.',
       });
     }
 

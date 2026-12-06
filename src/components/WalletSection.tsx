@@ -1,28 +1,147 @@
 import {
   ArrowDownLeft,
+  ArrowLeftRight,
   ArrowUpRight,
   Clock,
   Landmark,
+  PiggyBank,
   Trash2,
   TrendingDown,
-  TrendingUp,
   Wallet,
 } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import { formatRwf, parseAmountValue } from '../shared/format.js';
 import { formatKigaliDate, formatKigaliTime } from '../shared/timezone.js';
-import type { WalletSummaryDTO, WalletTransactionDTO } from '../shared/types.js';
+import type {
+  WalletSummaryDTO,
+  WalletTransactionDTO,
+  WalletTransactionType,
+} from '../shared/types.js';
+
+type WalletActionMode =
+  | 'deposit'
+  | 'withdraw'
+  | 'saving_withdraw'
+  | 'to_saving'
+  | 'to_wallet';
 
 interface WalletSectionProps {
   summary: WalletSummaryDTO;
   transactions: WalletTransactionDTO[];
   isOnline: boolean;
   onCreateTransaction: (payload: {
-    type: 'deposit' | 'withdraw';
+    type: WalletActionMode;
     amount: number;
     note?: string;
   }) => Promise<void>;
   onDeleteTransaction: (id: string) => Promise<void>;
+}
+
+const ACTION_META: Record<
+  WalletActionMode,
+  {
+    title: string;
+    submitLabel: string;
+    defaultNote: string;
+    placeholder: string;
+  }
+> = {
+  deposit: {
+    title: 'Deposit onto Wallet',
+    submitLabel: 'Confirm Deposit',
+    defaultNote: '',
+    placeholder: 'e.g. Top-up, Extra cash',
+  },
+  withdraw: {
+    title: 'Withdraw from Wallet',
+    submitLabel: 'Confirm Withdraw',
+    defaultNote: 'Withdraw from wallet',
+    placeholder: 'e.g. Cash out',
+  },
+  saving_withdraw: {
+    title: 'Withdraw from Saving',
+    submitLabel: 'Confirm Saving Withdraw',
+    defaultNote: 'To saving bank',
+    placeholder: 'e.g. To saving bank',
+  },
+  to_saving: {
+    title: 'Transfer Wallet → Saving',
+    submitLabel: 'Move to Saving',
+    defaultNote: 'Moved to saving',
+    placeholder: 'e.g. Moving extra money to saving',
+  },
+  to_wallet: {
+    title: 'Transfer Saving → Wallet',
+    submitLabel: 'Move to Wallet',
+    defaultNote: 'Moved to wallet',
+    placeholder: 'e.g. Needed for daily spending',
+  },
+};
+
+function getTxDisplay(type: WalletTransactionType): {
+  sign: '+' | '-' | '⇄';
+  badge: string;
+  colorClass: string;
+  iconBgClass: string;
+} {
+  switch (type) {
+    case 'deposit':
+      return {
+        sign: '+',
+        badge: 'Wallet +',
+        colorClass: 'text-green-700 dark:text-green-400',
+        iconBgClass:
+          'bg-green-50 text-green-600 dark:bg-green-950/60 dark:text-green-400',
+      };
+    case 'withdraw':
+      return {
+        sign: '-',
+        badge: 'Wallet -',
+        colorClass: 'text-slate-700 dark:text-slate-300',
+        iconBgClass:
+          'bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-400',
+      };
+    case 'daily_budget':
+      return {
+        sign: '-',
+        badge: 'Wallet (Day End)',
+        colorClass: 'text-slate-700 dark:text-slate-300',
+        iconBgClass:
+          'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300',
+      };
+    case 'daily_saving':
+      return {
+        sign: '+',
+        badge: 'Saving +',
+        colorClass: 'text-emerald-700 dark:text-emerald-400',
+        iconBgClass:
+          'bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400',
+      };
+    case 'saving_withdraw':
+      return {
+        sign: '-',
+        badge: 'Saving -',
+        colorClass: 'text-slate-700 dark:text-slate-300',
+        iconBgClass:
+          'bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-400',
+      };
+    case 'to_saving':
+      return {
+        sign: '⇄',
+        badge: 'Wallet → Saving',
+        colorClass: 'text-emerald-700 dark:text-emerald-400',
+        iconBgClass:
+          'bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400',
+      };
+    case 'to_wallet':
+      return {
+        sign: '⇄',
+        badge: 'Saving → Wallet',
+        colorClass: 'text-green-700 dark:text-green-400',
+        iconBgClass:
+          'bg-green-50 text-green-600 dark:bg-green-950/60 dark:text-green-400',
+      };
+  }
 }
 
 export function WalletSection({
@@ -32,17 +151,25 @@ export function WalletSection({
   onCreateTransaction,
   onDeleteTransaction,
 }: WalletSectionProps) {
-  const [actionMode, setActionMode] = useState<'deposit' | 'withdraw' | null>(null);
+  const [actionMode, setActionMode] = useState<WalletActionMode | null>(null);
   const [amountInput, setAmountInput] = useState('');
   const [noteInput, setNoteInput] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  function openAction(mode: 'deposit' | 'withdraw') {
+  function getMaxForAction(mode: WalletActionMode): number | null {
+    if (mode === 'deposit') return null;
+    if (mode === 'withdraw' || mode === 'to_saving') {
+      return summary.availableBalance;
+    }
+    return summary.savingBalance;
+  }
+
+  function openAction(mode: WalletActionMode) {
     setActionMode(mode);
     setAmountInput('');
-    setNoteInput(mode === 'withdraw' ? 'To saving bank' : '');
+    setNoteInput(ACTION_META[mode].defaultNote);
     setError(null);
   }
 
@@ -62,9 +189,14 @@ export function WalletSection({
       return;
     }
 
-    if (actionMode === 'withdraw' && rounded > summary.availableBalance) {
+    const maxAvailable = getMaxForAction(actionMode);
+    if (maxAvailable !== null && rounded > maxAvailable) {
+      const sourceName =
+        actionMode === 'withdraw' || actionMode === 'to_saving'
+          ? 'wallet'
+          : 'saving';
       setError(
-        `Insufficient wallet balance (${formatRwf(summary.availableBalance)} available).`
+        `Insufficient ${sourceName} balance (${formatRwf(maxAvailable)} available).`
       );
       return;
     }
@@ -99,6 +231,8 @@ export function WalletSection({
     }
   }
 
+  const maxForCurrent = actionMode ? getMaxForAction(actionMode) : null;
+
   return (
     <div className="space-y-4">
       {/* Wallet Hero Card */}
@@ -110,7 +244,7 @@ export function WalletSection({
           <div className="flex items-center gap-2">
             <Wallet className="h-4 w-4 text-green-100" />
             <span className="text-xs font-semibold tracking-wide text-green-100 uppercase">
-              Wallet Balance
+              Wallet Balance (Daily Use)
             </span>
           </div>
           {summary.activeLimitLabel && (
@@ -127,7 +261,7 @@ export function WalletSection({
         {summary.todayDailyLimit !== null && (
           <div className="mt-3 space-y-1.5 rounded-2xl bg-black/15 p-3 text-xs text-green-50">
             <div className="flex items-center justify-between">
-              <span>Today&apos;s daily allowance:</span>
+              <span>Today&apos;s daily budget:</span>
               <span className="font-bold">
                 {formatRwf(summary.todayDailyLimit)}
               </span>
@@ -142,28 +276,29 @@ export function WalletSection({
               <div className="flex items-center gap-1.5 pt-1 text-green-200">
                 <Clock className="h-3.5 w-3.5 shrink-0" />
                 <span>
-                  {formatRwf(summary.todayRemaining)} left today — unspent amount moves to wallet after midnight.
+                  {summary.todayPendingSaving > 0
+                    ? `${formatRwf(summary.todayPendingSaving)} unused today moves to Saving at midnight (remaining budget is deducted from Wallet).`
+                    : `${formatRwf(summary.todayRemaining)} left in today's budget (deposit to Wallet to track daily savings).`}
                 </span>
               </div>
             ) : summary.todayOverspend > 0 ? (
               <div className="flex items-center gap-1.5 pt-1 text-amber-200">
                 <TrendingDown className="h-3.5 w-3.5 shrink-0" />
                 <span>
-                  {summary.todayWalletUsed > 0
-                    ? `Using ${formatRwf(summary.todayWalletUsed)} from wallet for today's extra spending.`
-                    : `Exceeded today's allowance by ${formatRwf(summary.todayOverspend)}.`}
+                  Exceeded today&apos;s budget by{' '}
+                  {formatRwf(summary.todayOverspend)} (deducted from Wallet).
                 </span>
               </div>
             ) : null}
           </div>
         )}
 
-        <div className="mt-4 grid grid-cols-2 gap-2.5">
+        <div className="mt-4 grid grid-cols-3 gap-2">
           <button
             type="button"
             disabled={!isOnline}
             onClick={() => openAction('deposit')}
-            className="flex items-center justify-center gap-2 rounded-2xl bg-white px-4 py-3 text-sm font-bold text-green-700 shadow-xs hover:bg-green-50 disabled:cursor-not-allowed disabled:opacity-60"
+            className="flex items-center justify-center gap-1.5 rounded-2xl bg-white px-3 py-2.5 text-xs font-bold text-green-700 shadow-xs hover:bg-green-50 disabled:cursor-not-allowed disabled:opacity-60 sm:text-sm"
           >
             <ArrowDownLeft className="h-4 w-4" />
             Deposit
@@ -171,30 +306,84 @@ export function WalletSection({
           <button
             type="button"
             disabled={!isOnline || summary.availableBalance <= 0}
-            onClick={() => openAction('withdraw')}
-            className="flex items-center justify-center gap-2 rounded-2xl bg-white/15 px-4 py-3 text-sm font-bold text-white ring-1 ring-white/30 hover:bg-white/25 disabled:cursor-not-allowed disabled:opacity-50"
+            onClick={() => openAction('to_saving')}
+            className="flex items-center justify-center gap-1.5 rounded-2xl bg-white/15 px-3 py-2.5 text-xs font-bold text-white ring-1 ring-white/30 hover:bg-white/25 disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm"
           >
-            <Landmark className="h-4 w-4" />
+            <ArrowLeftRight className="h-4 w-4" />
+            To Saving
+          </button>
+          <button
+            type="button"
+            disabled={!isOnline || summary.availableBalance <= 0}
+            onClick={() => openAction('withdraw')}
+            className="flex items-center justify-center gap-1.5 rounded-2xl bg-white/15 px-3 py-2.5 text-xs font-bold text-white ring-1 ring-white/30 hover:bg-white/25 disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm"
+          >
+            <ArrowUpRight className="h-4 w-4" />
             Withdraw
           </button>
         </div>
       </section>
 
-      {/* Deposit / Withdraw Form */}
+      {/* Saving Balance Card */}
+      <section
+        aria-label="Saving balance"
+        className="rounded-3xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-400">
+              <PiggyBank className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-xs font-bold tracking-wide text-slate-500 uppercase dark:text-slate-400">
+                Saving Balance
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Unused daily money saved automatically
+              </p>
+            </div>
+          </div>
+
+          <p className="text-2xl font-extrabold text-emerald-700 dark:text-emerald-400">
+            {formatRwf(summary.savingBalance)}
+          </p>
+        </div>
+
+        <div className="mt-4 grid grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            disabled={!isOnline || summary.savingBalance <= 0}
+            onClick={() => openAction('to_wallet')}
+            className="flex items-center justify-center gap-1.5 rounded-2xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs font-bold text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+          >
+            <ArrowLeftRight className="h-4 w-4 text-green-600 dark:text-green-400" />
+            Move to Wallet
+          </button>
+          <button
+            type="button"
+            disabled={!isOnline || summary.savingBalance <= 0}
+            onClick={() => openAction('saving_withdraw')}
+            className="flex items-center justify-center gap-1.5 rounded-2xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs font-bold text-slate-800 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 sm:text-sm dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+          >
+            <Landmark className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+            Withdraw Saving
+          </button>
+        </div>
+      </section>
+
+      {/* Deposit / Withdraw / Transfer Form */}
       {actionMode && (
         <section
-          aria-label={actionMode === 'deposit' ? 'Deposit to wallet' : 'Withdraw from wallet'}
+          aria-label={ACTION_META[actionMode].title}
           className="rounded-3xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5 dark:border-slate-800 dark:bg-slate-900"
         >
           <div className="mb-3 flex items-center justify-between">
             <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-              {actionMode === 'deposit'
-                ? 'Deposit onto Wallet'
-                : 'Withdraw from Wallet'}
+              {ACTION_META[actionMode].title}
             </h3>
-            {actionMode === 'withdraw' && (
+            {maxForCurrent !== null && (
               <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                Max: {formatRwf(summary.availableBalance)}
+                Available: {formatRwf(maxForCurrent)}
               </span>
             )}
           </div>
@@ -225,13 +414,13 @@ export function WalletSection({
                   RWF
                 </span>
               </div>
-              {actionMode === 'withdraw' && summary.availableBalance > 0 && (
+              {maxForCurrent !== null && maxForCurrent > 0 && (
                 <button
                   type="button"
-                  onClick={() => setAmountInput(String(summary.availableBalance))}
+                  onClick={() => setAmountInput(String(maxForCurrent))}
                   className="mt-1.5 text-xs font-semibold text-green-700 hover:underline dark:text-green-400"
                 >
-                  Withdraw all ({formatRwf(summary.availableBalance)})
+                  Use all ({formatRwf(maxForCurrent)})
                 </button>
               )}
             </div>
@@ -247,11 +436,7 @@ export function WalletSection({
                 id="wallet-tx-note"
                 type="text"
                 maxLength={500}
-                placeholder={
-                  actionMode === 'deposit'
-                    ? 'e.g. Top-up, Extra cash'
-                    : 'e.g. To saving bank'
-                }
+                placeholder={ACTION_META[actionMode].placeholder}
                 value={noteInput}
                 onChange={(e) => setNoteInput(e.target.value)}
                 className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-green-600 focus:bg-white focus:ring-2 focus:ring-green-600/20 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-green-500 dark:focus:bg-slate-900"
@@ -278,37 +463,34 @@ export function WalletSection({
                 disabled={isSubmitting}
                 className="rounded-xl bg-green-600 py-2.5 text-xs font-semibold text-white hover:bg-green-700 disabled:opacity-60"
               >
-                {isSubmitting
-                  ? 'Saving...'
-                  : actionMode === 'deposit'
-                    ? 'Confirm Deposit'
-                    : 'Confirm Withdraw'}
+                {isSubmitting ? 'Saving...' : ACTION_META[actionMode].submitLabel}
               </button>
             </div>
           </form>
         </section>
       )}
 
-      {/* Wallet Activity History */}
-      <section aria-label="Wallet history" className="space-y-2.5">
+      {/* Wallet & Saving Activity History */}
+      <section aria-label="Wallet and saving activity" className="space-y-2.5">
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-            Wallet Activity
+            Wallet &amp; Saving Activity
           </h3>
           <span className="text-xs text-slate-500 dark:text-slate-400">
-            Rollovers, deposits &amp; withdrawals
+            Newest first
           </span>
         </div>
 
         {transactions.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-slate-200 bg-white px-4 py-8 text-center text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
-            No wallet activity yet. Unspent daily money rolls in automatically after midnight, or tap Deposit to add funds.
+            No activity yet. Deposit money into Wallet, and unused daily allowances will move into Saving automatically after midnight.
           </div>
         ) : (
           <div className="space-y-2">
             {transactions.map((tx) => {
-              const isInflow = tx.type === 'deposit' || tx.type === 'rollover';
-              const isManual = tx.type === 'deposit' || tx.type === 'withdraw';
+              const display = getTxDisplay(tx.type);
+              const isAuto =
+                tx.type === 'daily_budget' || tx.type === 'daily_saving';
 
               return (
                 <article
@@ -317,47 +499,45 @@ export function WalletSection({
                 >
                   <div className="flex min-w-0 items-center gap-3">
                     <div
-                      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
-                        isInflow
-                          ? 'bg-green-50 text-green-600 dark:bg-green-950/60 dark:text-green-400'
-                          : 'bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-400'
-                      }`}
+                      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${display.iconBgClass}`}
                     >
                       {tx.type === 'deposit' ? (
                         <ArrowDownLeft className="h-4 w-4" />
-                      ) : tx.type === 'withdraw' ? (
+                      ) : tx.type === 'withdraw' || tx.type === 'saving_withdraw' ? (
                         <ArrowUpRight className="h-4 w-4" />
-                      ) : tx.type === 'rollover' ? (
-                        <TrendingUp className="h-4 w-4" />
+                      ) : tx.type === 'to_saving' || tx.type === 'to_wallet' ? (
+                        <ArrowLeftRight className="h-4 w-4" />
+                      ) : tx.type === 'daily_saving' ? (
+                        <PiggyBank className="h-4 w-4" />
                       ) : (
-                        <TrendingDown className="h-4 w-4" />
+                        <Clock className="h-4 w-4" />
                       )}
                     </div>
 
                     <div className="min-w-0">
-                      <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
-                        {tx.note}
-                      </p>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <p className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {tx.note}
+                        </p>
+                        <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                          {display.badge}
+                        </span>
+                      </div>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        {formatKigaliDate(tx.createdAt)} • {formatKigaliTime(tx.createdAt)}
-                        {!isManual ? ' • Auto' : ''}
+                        {formatKigaliDate(tx.createdAt)} •{' '}
+                        {formatKigaliTime(tx.createdAt)}
+                        {isAuto ? ' • Auto' : ''}
                       </p>
                     </div>
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1.5">
-                    <span
-                      className={`text-sm font-bold ${
-                        isInflow
-                          ? 'text-green-700 dark:text-green-400'
-                          : 'text-slate-700 dark:text-slate-300'
-                      }`}
-                    >
-                      {isInflow ? '+' : '-'}
+                    <span className={`text-sm font-bold ${display.colorClass}`}>
+                      {display.sign === '⇄' ? '' : display.sign}
                       {formatRwf(tx.amount)}
                     </span>
 
-                    {isManual && isOnline && (
+                    {!isAuto && isOnline && (
                       <button
                         type="button"
                         disabled={deletingId === tx.id}

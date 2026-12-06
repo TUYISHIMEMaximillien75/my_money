@@ -108,27 +108,17 @@ export function QuickExpenseForm({
     const projectedToday = walletTodaySpent + pendingAdd;
     if (projectedToday <= walletDailyAllowance) return null;
 
-    const extraNeeded =
+    const overAmount =
       Math.round((projectedToday - walletDailyAllowance) * 100) / 100;
-    const prevOverspend = Math.max(0, walletTodaySpent - walletDailyAllowance);
-    const prevWalletUsed = Math.min(walletAvailableBalance + prevOverspend, prevOverspend);
-    const walletAfterPrev = walletAvailableBalance;
-    const additionalFromWallet = Math.min(
-      walletAfterPrev,
-      Math.max(0, projectedToday - Math.max(walletTodaySpent, walletDailyAllowance))
-    );
-    const uncovered = Math.max(
+    const walletAfterThis = Math.max(
       0,
-      Math.round((extraNeeded - (prevWalletUsed + additionalFromWallet)) * 100) / 100
+      Math.round((walletAvailableBalance - pendingAdd) * 100) / 100
     );
 
-    if (additionalFromWallet > 0 && uncovered <= 0) {
-      return `Today's daily allowance (${formatRwf(walletDailyAllowance)}) will be exceeded — ${formatRwf(additionalFromWallet)} will be taken from your Wallet.`;
+    if (walletAvailableBalance >= pendingAdd) {
+      return `Exceeds today's daily budget (${formatRwf(walletDailyAllowance)}) by ${formatRwf(overAmount)}. Wallet will have ${formatRwf(walletAfterThis)} left.`;
     }
-    if (additionalFromWallet > 0 && uncovered > 0) {
-      return `Exceeds today's allowance (${formatRwf(walletDailyAllowance)}) and empties your Wallet (${formatRwf(additionalFromWallet)} from wallet, ${formatRwf(uncovered)} over).`;
-    }
-    return `Exceeds today's daily allowance (${formatRwf(walletDailyAllowance)}) by ${formatRwf(extraNeeded)} (Wallet is empty).`;
+    return `Exceeds today's daily budget (${formatRwf(walletDailyAllowance)}) by ${formatRwf(overAmount)} (more than your ${formatRwf(walletAvailableBalance)} Wallet balance).`;
   }, [
     amountInput,
     walletAvailableBalance,

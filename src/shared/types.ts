@@ -66,7 +66,14 @@ export interface LimitsResponseDTO {
   limits: SpendingLimitDTO[];
 }
 
-export type WalletTransactionType = 'deposit' | 'withdraw' | 'rollover' | 'overspend';
+export type WalletTransactionType =
+  | 'deposit'
+  | 'withdraw'
+  | 'saving_withdraw'
+  | 'to_saving'
+  | 'to_wallet'
+  | 'daily_budget'
+  | 'daily_saving';
 
 export interface WalletTransactionDTO {
   id: string;
@@ -80,11 +87,12 @@ export interface WalletTransactionDTO {
 export interface WalletSummaryDTO {
   settledBalance: number;
   availableBalance: number;
+  savingBalance: number;
   todayDailyLimit: number | null;
   todaySpent: number;
   todayRemaining: number;
+  todayPendingSaving: number;
   todayOverspend: number;
-  todayWalletUsed: number;
   activeLimitLabel: string | null;
 }
 

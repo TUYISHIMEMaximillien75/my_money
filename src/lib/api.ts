@@ -186,7 +186,7 @@ export async function fetchWallet(): Promise<WalletResponseDTO> {
 }
 
 export async function createWalletTransaction(payload: {
-  type: 'deposit' | 'withdraw';
+  type: 'deposit' | 'withdraw' | 'saving_withdraw' | 'to_saving' | 'to_wallet';
   amount: number;
   note?: string;
 }): Promise<WalletResponseDTO> {

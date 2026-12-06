@@ -46,6 +46,7 @@ function pickActiveDailyLimit(
   todayStr: string
 ): {
   row: SpendingLimitRow;
+  period: LimitPeriod;
   fromDate: string;
   toDate: string;
   dailyAllowance: number;
@@ -79,11 +80,86 @@ function pickActiveDailyLimit(
 
   return {
     row: chosen.row,
+    period: chosen.period,
     fromDate: chosen.fromDate,
     toDate: chosen.toDate,
     dailyAllowance: breakdown.dailyAllowance,
     label: getLimitPeriodLabel(chosen.period, chosen.fromDate, chosen.toDate),
   };
+}
+
+function applyTransactionToBalances(
+  tx: { type: string; amount: string | number },
+  state: { walletCents: number; savingCents: number }
+): void {
+  const cents = Math.round(Number(tx.amount) * 100);
+  switch (tx.type as WalletTransactionType) {
+    case 'deposit':
+      state.walletCents += cents;
+      break;
+    case 'withdraw':
+    case 'daily_budget':
+      state.walletCents = Math.max(0, state.walletCents - cents);
+      break;
+    case 'daily_saving':
+      state.savingCents += cents;
+      break;
+    case 'saving_withdraw':
+      state.savingCents = Math.max(0, state.savingCents - cents);
+      break;
+    case 'to_saving': {
+      const moved = Math.min(state.walletCents, cents);
+      state.walletCents -= moved;
+      state.savingCents += moved;
+      break;
+    }
+    case 'to_wallet': {
+      const moved = Math.min(state.savingCents, cents);
+      state.savingCents -= moved;
+      state.walletCents += moved;
+      break;
+    }
+  }
+}
+
+async function upsertAutoDayTx(
+  refDate: string,
+  type: 'daily_budget' | 'daily_saving',
+  amountCents: number,
+  note: string,
+  settledAt: Date
+): Promise<void> {
+  const db = getDb();
+  if (amountCents <= 0) {
+    await db
+      .delete(walletTransactions)
+      .where(
+        and(
+          eq(walletTransactions.refDate, refDate),
+          eq(walletTransactions.type, type)
+        )
+      );
+    return;
+  }
+
+  const amountStr = (amountCents / 100).toFixed(2);
+  await db
+    .insert(walletTransactions)
+    .values({
+      type,
+      amount: amountStr,
+      note,
+      refDate,
+      createdAt: settledAt,
+    })
+    .onConflictDoUpdate({
+      target: [walletTransactions.refDate, walletTransactions.type],
+      set: {
+        amount: amountStr,
+        note,
+        createdAt: settledAt,
+      },
+    });
 }
 
 export async function reconcileAndBuildWallet(): Promise<WalletResponseDTO> {
@@ -94,19 +170,32 @@ export async function reconcileAndBuildWallet(): Promise<WalletResponseDTO> {
   const limitRows = await db.select().from(spendingLimits);
   const activeLimit = pickActiveDailyLimit(limitRows, todayStr);
 
-  // Settle completed past days within the active limit window
+  // Settle completed past days chronologically
   if (activeLimit) {
     const createdDay = getKigaliDateKey(activeLimit.row.createdAt);
     const earliestAllowed = shiftDateStr(todayStr, -60);
+
+    // Recurring limits (today/week/month) reconcile from limit creation across week/month boundaries
     let trackingStart =
-      activeLimit.fromDate > createdDay ? activeLimit.fromDate : createdDay;
+      activeLimit.period === 'custom'
+        ? activeLimit.fromDate > createdDay
+          ? activeLimit.fromDate
+          : createdDay
+        : createdDay;
+
     if (trackingStart < earliestAllowed) {
       trackingStart = earliestAllowed;
     }
 
-    if (trackingStart <= yesterdayStr) {
+    const trackingEnd =
+      activeLimit.period === 'custom' && activeLimit.toDate < yesterdayStr
+        ? activeLimit.toDate
+        : yesterdayStr;
+
+    if (trackingStart <= trackingEnd) {
       const rangeStart = new Date(`${trackingStart}T00:00:00+02:00`);
-      const rangeEndExclusive = new Date(`${todayStr}T00:00:00+02:00`);
+      const dayAfterEnd = shiftDateStr(trackingEnd, 1);
+      const rangeEndExclusive = new Date(`${dayAfterEnd}T00:00:00+02:00`);
 
       const pastExpenses = await db
         .select({
@@ -127,69 +216,106 @@ export async function reconcileAndBuildWallet(): Promise<WalletResponseDTO> {
         spentByDate.set(key, (spentByDate.get(key) ?? 0) + Number(exp.amount));
       }
 
+      // Load manual transactions + transactions strictly before trackingStart to track exact running wallet balance
+      const allTxBeforeReconcile = await db
+        .select()
+        .from(walletTransactions)
+        .orderBy(asc(walletTransactions.createdAt));
+
+      const nonReconciledTx = allTxBeforeReconcile.filter(
+        (tx) =>
+          !tx.refDate ||
+          tx.refDate < trackingStart ||
+          (tx.type !== 'daily_budget' && tx.type !== 'daily_saving')
+      );
+
+      const state = { walletCents: 0, savingCents: 0 };
+      let txIdx = 0;
+
+      // Apply all transactions before trackingStart
+      while (
+        txIdx < nonReconciledTx.length &&
+        nonReconciledTx[txIdx].createdAt < rangeStart
+      ) {
+        applyTransactionToBalances(nonReconciledTx[txIdx], state);
+        txIdx += 1;
+      }
+
+      const dailyBudgetCents = Math.round(activeLimit.dailyAllowance * 100);
       let cursor = trackingStart;
-      while (cursor <= yesterdayStr) {
-        const spent = spentByDate.get(cursor) ?? 0;
-        const diffCents = Math.round((activeLimit.dailyAllowance - spent) * 100);
-        const dayLabel = formatKigaliDate(`${cursor}T12:00:00+02:00`);
 
-        if (diffCents === 0) {
-          await db
-            .delete(walletTransactions)
-            .where(eq(walletTransactions.refDate, cursor));
-        } else {
-          const type: WalletTransactionType =
-            diffCents > 0 ? 'rollover' : 'overspend';
-          const amountStr = (Math.abs(diffCents) / 100).toFixed(2);
-          const note =
-            type === 'rollover'
-              ? `Unspent daily limit (${dayLabel})`
-              : `Used for daily overspend (${dayLabel})`;
-          const settledAt = new Date(`${cursor}T23:59:59+02:00`);
-
-          await db
-            .insert(walletTransactions)
-            .values({
-              type,
-              amount: amountStr,
-              note,
-              refDate: cursor,
-              createdAt: settledAt,
-            })
-            .onConflictDoUpdate({
-              target: walletTransactions.refDate,
-              set: {
-                type,
-                amount: amountStr,
-                note,
-                createdAt: settledAt,
-              },
-            });
+      while (cursor <= trackingEnd) {
+        const dayEndExclusive = new Date(
+          `${shiftDateStr(cursor, 1)}T00:00:00+02:00`
+        );
+        // Apply any manual deposits/withdrawals/transfers that happened during day `cursor`
+        while (
+          txIdx < nonReconciledTx.length &&
+          nonReconciledTx[txIdx].createdAt < dayEndExclusive
+        ) {
+          applyTransactionToBalances(nonReconciledTx[txIdx], state);
+          txIdx += 1;
         }
+
+        const spentCents = Math.round((spentByDate.get(cursor) ?? 0) * 100);
+        const walletBeforeSettlement = state.walletCents;
+
+        // End-of-day rule:
+        // 1. Remove today's budgeted amount (or total spent if overspent) from Wallet, up to available Wallet balance.
+        // 2. Any unused portion of the Wallet-funded daily budget moves into Saving.
+        const budgetBackedCents = Math.min(walletBeforeSettlement, dailyBudgetCents);
+        const neededFromWalletCents = Math.max(dailyBudgetCents, spentCents);
+        const walletDeductionCents = Math.min(
+          walletBeforeSettlement,
+          neededFromWalletCents
+        );
+        const savingAdditionCents = Math.max(0, budgetBackedCents - spentCents);
+
+        const dayLabel = formatKigaliDate(`${cursor}T12:00:00+02:00`);
+        const settledAtBudget = new Date(`${cursor}T23:59:58+02:00`);
+        const settledAtSaving = new Date(`${cursor}T23:59:59+02:00`);
+
+        await upsertAutoDayTx(
+          cursor,
+          'daily_budget',
+          walletDeductionCents,
+          `Daily budget settled (${dayLabel})`,
+          settledAtBudget
+        );
+        await upsertAutoDayTx(
+          cursor,
+          'daily_saving',
+          savingAdditionCents,
+          `Unused daily budget saved (${dayLabel})`,
+          settledAtSaving
+        );
+
+        state.walletCents = Math.max(
+          0,
+          state.walletCents - walletDeductionCents
+        );
+        state.savingCents += savingAdditionCents;
 
         cursor = shiftDateStr(cursor, 1);
       }
     }
   }
 
-  // Fetch all wallet transactions chronologically to compute settled balance
+  // Recompute final settled Wallet & Saving balances from full chronological ledger
   const txRows = await db
     .select()
     .from(walletTransactions)
     .orderBy(asc(walletTransactions.createdAt));
 
-  let settledCents = 0;
+  const finalState = { walletCents: 0, savingCents: 0 };
   for (const tx of txRows) {
-    const cents = Math.round(Number(tx.amount) * 100);
-    if (tx.type === 'deposit' || tx.type === 'rollover') {
-      settledCents += cents;
-    } else {
-      settledCents = Math.max(0, settledCents - cents);
-    }
+    applyTransactionToBalances(tx, finalState);
   }
-  const settledBalance = settledCents / 100;
 
-  // Compute today's live spending against active daily allowance
+  const settledBalance = finalState.walletCents / 100;
+  const savingBalance = finalState.savingCents / 100;
+
+  // Compute today's live spending against Wallet and daily allowance
   const todayBounds = getKigaliPeriodBounds('today');
   const todayExpenses = await db
     .select({ amount: expenses.amount })
@@ -207,11 +333,14 @@ export async function reconcileAndBuildWallet(): Promise<WalletResponseDTO> {
   }
   const todaySpent = todayCents / 100;
 
+  // During today, money already spent today reduces live Wallet balance
+  const availableWalletCents = Math.max(0, finalState.walletCents - todayCents);
+  const availableBalance = availableWalletCents / 100;
+
   let todayDailyLimit: number | null = null;
   let todayRemaining = 0;
+  let todayPendingSaving = 0;
   let todayOverspend = 0;
-  let todayWalletUsed = 0;
-  let availableBalance = settledBalance;
   let activeLimitLabel: string | null = null;
 
   if (activeLimit) {
@@ -220,22 +349,22 @@ export async function reconcileAndBuildWallet(): Promise<WalletResponseDTO> {
     const limitCents = Math.round(todayDailyLimit * 100);
     const remCents = Math.max(0, limitCents - todayCents);
     const overCents = Math.max(0, todayCents - limitCents);
-    const walletUsedCents = Math.min(settledCents, overCents);
+    const pendingSaveCents = Math.min(availableWalletCents, remCents);
 
     todayRemaining = remCents / 100;
+    todayPendingSaving = pendingSaveCents / 100;
     todayOverspend = overCents / 100;
-    todayWalletUsed = walletUsedCents / 100;
-    availableBalance = Math.max(0, settledCents - walletUsedCents) / 100;
   }
 
   const summary: WalletSummaryDTO = {
     settledBalance,
     availableBalance,
+    savingBalance,
     todayDailyLimit,
     todaySpent,
     todayRemaining,
+    todayPendingSaving,
     todayOverspend,
-    todayWalletUsed,
     activeLimitLabel,
   };
 

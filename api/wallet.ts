@@ -10,6 +10,29 @@ import {
 } from './_lib/http.js';
 import { reconcileAndBuildWallet } from './_lib/wallet.js';
 
+type ManualWalletTxType =
+  | 'deposit'
+  | 'withdraw'
+  | 'saving_withdraw'
+  | 'to_saving'
+  | 'to_wallet';
+
+const ALLOWED_MANUAL_TYPES = new Set<ManualWalletTxType>([
+  'deposit',
+  'withdraw',
+  'saving_withdraw',
+  'to_saving',
+  'to_wallet',
+]);
+
+const DEFAULT_NOTES: Record<ManualWalletTxType, string> = {
+  deposit: 'Deposit to wallet',
+  withdraw: 'Withdraw from wallet',
+  saving_withdraw: 'Withdraw from saving',
+  to_saving: 'Transfer from wallet to saving',
+  to_wallet: 'Transfer from saving to wallet',
+};
+
 async function handleGet(req: ApiRequest, res: ApiResponse) {
   const session = requireAuth(req, res);
   if (!session) return;
@@ -32,12 +55,16 @@ async function handlePost(req: ApiRequest, res: ApiResponse) {
     return sendJson(res, 400, { error: 'Invalid JSON request body.' });
   }
 
-  if (body.type !== 'deposit' && body.type !== 'withdraw') {
+  if (
+    typeof body.type !== 'string' ||
+    !ALLOWED_MANUAL_TYPES.has(body.type as ManualWalletTxType)
+  ) {
     return sendJson(res, 400, {
-      error: 'Transaction type must be "deposit" or "withdraw".',
+      error:
+        'Transaction type must be deposit, withdraw, saving_withdraw, to_saving, or to_wallet.',
     });
   }
-  const txType = body.type;
+  const txType = body.type as ManualWalletTxType;
 
   let numericAmount: number;
   if (typeof body.amount === 'number') {
@@ -63,24 +90,28 @@ async function handlePost(req: ApiRequest, res: ApiResponse) {
   const normalizedAmount = cents / 100;
   const normalizedAmountStr = normalizedAmount.toFixed(2);
 
-  let note =
-    typeof body.note === 'string' ? body.note.trim() : '';
+  let note = typeof body.note === 'string' ? body.note.trim() : '';
   if (!note) {
-    note =
-      txType === 'deposit'
-        ? 'Deposit to wallet'
-        : 'Withdraw to saving bank';
+    note = DEFAULT_NOTES[txType];
   }
   if (note.length > 500) {
     return sendJson(res, 400, { error: 'Note must be 500 characters or fewer.' });
   }
 
-  if (txType === 'withdraw') {
+  if (txType !== 'deposit') {
     const current = await reconcileAndBuildWallet();
-    if (normalizedAmount > current.summary.availableBalance) {
-      return sendJson(res, 400, {
-        error: `Insufficient wallet balance (${formatRwf(current.summary.availableBalance)} available).`,
-      });
+    if (txType === 'withdraw' || txType === 'to_saving') {
+      if (normalizedAmount > current.summary.availableBalance) {
+        return sendJson(res, 400, {
+          error: `Insufficient wallet balance (${formatRwf(current.summary.availableBalance)} available).`,
+        });
+      }
+    } else if (txType === 'saving_withdraw' || txType === 'to_wallet') {
+      if (normalizedAmount > current.summary.savingBalance) {
+        return sendJson(res, 400, {
+          error: `Insufficient saving balance (${formatRwf(current.summary.savingBalance)} available).`,
+        });
+      }
     }
   }
 

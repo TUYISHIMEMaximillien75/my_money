@@ -72,11 +72,12 @@ const EMPTY_WALLET: WalletResponseDTO = {
   summary: {
     settledBalance: 0,
     availableBalance: 0,
+    savingBalance: 0,
     todayDailyLimit: null,
     todaySpent: 0,
     todayRemaining: 0,
+    todayPendingSaving: 0,
     todayOverspend: 0,
-    todayWalletUsed: 0,
     activeLimitLabel: null,
   },
   transactions: [],
@@ -540,7 +541,7 @@ export default function App() {
   }
 
   async function handleWalletTransaction(payload: {
-    type: 'deposit' | 'withdraw';
+    type: 'deposit' | 'withdraw' | 'saving_withdraw' | 'to_saving' | 'to_wallet';
     amount: number;
     note?: string;
   }) {
@@ -643,26 +644,25 @@ export default function App() {
   }, [limits, pendingExpenses, pendingTodayAmount]);
 
   const effectiveWallet = useMemo(() => {
-    if (pendingTodayAmount <= 0 || wallet.summary.todayDailyLimit === null) {
+    if (pendingTodayAmount <= 0) {
       return wallet;
     }
     const todaySpent =
       Math.round((wallet.summary.todaySpent + pendingTodayAmount) * 100) / 100;
-    const dailyLimit = wallet.summary.todayDailyLimit;
-    const todayRemaining = Math.max(
-      0,
-      Math.round((dailyLimit - todaySpent) * 100) / 100
-    );
-    const todayOverspend = Math.max(
-      0,
-      Math.round((todaySpent - dailyLimit) * 100) / 100
-    );
-    const settled = wallet.summary.settledBalance;
-    const todayWalletUsed = Math.min(settled, todayOverspend);
     const availableBalance = Math.max(
       0,
-      Math.round((settled - todayWalletUsed) * 100) / 100
+      Math.round((wallet.summary.availableBalance - pendingTodayAmount) * 100) / 100
     );
+    const dailyLimit = wallet.summary.todayDailyLimit;
+    const todayRemaining =
+      dailyLimit !== null
+        ? Math.max(0, Math.round((dailyLimit - todaySpent) * 100) / 100)
+        : 0;
+    const todayOverspend =
+      dailyLimit !== null
+        ? Math.max(0, Math.round((todaySpent - dailyLimit) * 100) / 100)
+        : 0;
+    const todayPendingSaving = Math.min(availableBalance, todayRemaining);
 
     return {
       ...wallet,
@@ -670,8 +670,8 @@ export default function App() {
         ...wallet.summary,
         todaySpent,
         todayRemaining,
+        todayPendingSaving,
         todayOverspend,
-        todayWalletUsed,
         availableBalance,
       },
     };
@@ -879,7 +879,7 @@ export default function App() {
               );
             })}
 
-            {/* Quick Wallet Balance strip on Home */}
+            {/* Quick Wallet & Saving Balance strip on Home */}
             <button
               type="button"
               onClick={() => setActiveTab('wallet')}
@@ -891,15 +891,15 @@ export default function App() {
                 </div>
                 <div>
                   <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                    Wallet Balance
+                    Wallet • Saving: {formatRwf(effectiveWallet.summary.savingBalance)}
                   </p>
                   {effectiveWallet.summary.todayDailyLimit !== null && (
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
                       {effectiveWallet.summary.todayRemaining > 0
-                        ? `${formatRwf(effectiveWallet.summary.todayRemaining)} left today`
+                        ? `${formatRwf(effectiveWallet.summary.todayRemaining)} left of today's budget`
                         : effectiveWallet.summary.todayOverspend > 0
-                          ? `${formatRwf(effectiveWallet.summary.todayOverspend)} over today's allowance`
-                          : 'Daily allowance reached'}
+                          ? `${formatRwf(effectiveWallet.summary.todayOverspend)} over today's budget`
+                          : 'Daily budget reached'}
                     </p>
                   )}
                 </div>
