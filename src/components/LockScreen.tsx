@@ -90,7 +90,7 @@ export function LockScreen({ onUnlock, isDark, onToggleTheme }: LockScreenProps)
                   onChange={(e) => setPasscode(e.target.value)}
                   placeholder="Enter your PIN or password"
                   disabled={isSubmitting}
-                  className="w-full rounded-2xl border border-slate-200 bg-slate-50 py-3.5 pr-12 pl-10 text-base text-slate-900 placeholder:text-slate-400 focus:border-green-600 focus:bg-white focus:ring-2 focus:ring-green-600/20 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:border-green-500 dark:focus:bg-slate-900"
+                  className="w-full rounded-2xl border border-slate-200 bg-slate-50 py-3.5 pr-12 pl-10 text-base text-slate-900 placeholder:text-slate-400 focus:border-green-600 focus:bg-white focus:ring-2 focus:ring-green-600/20 focus:outline-none disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-green-500 dark:focus:bg-slate-900"
                 />
                 <button
                   type="button"

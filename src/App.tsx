@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   History,
   Home,
   Lock,
@@ -11,30 +12,44 @@ import { ExpenseList } from './components/ExpenseList.tsx';
 import { LockScreen } from './components/LockScreen.tsx';
 import { PeriodFilters } from './components/PeriodFilters.tsx';
 import { QuickExpenseForm } from './components/QuickExpenseForm.tsx';
+import { SpendingLimitsCard } from './components/SpendingLimitsCard.tsx';
 import { SpendingSummary } from './components/SpendingSummary.tsx';
 import { SyncStatusBadge } from './components/SyncStatusBadge.tsx';
+import { WalletSection } from './components/WalletSection.tsx';
 import {
   ApiError,
   checkSession,
   createExpense,
+  createWalletTransaction,
   deleteExpense,
+  deleteLimit,
+  deleteWalletTransaction,
   fetchExpenses,
+  fetchLimits,
+  fetchWallet,
   login,
   logout,
+  saveLimit,
 } from './lib/api.ts';
 import {
   addPendingExpense,
   clearAllOfflineData,
   getCachedExpenses,
+  getCachedLimits,
+  getCachedWallet,
   getPendingExpenses,
   hasValidOfflineUnlockHint,
   mergeCachedExpenses,
   removeCachedExpense,
   removePendingExpense,
   replaceCachedExpenses,
+  replaceCachedLimits,
+  saveCachedWallet,
   setOfflineUnlockHint,
   updatePendingExpense,
 } from './lib/offlineDb.ts';
+import { formatRwf } from './shared/format.js';
+import { evaluateLimitStatus, getLimitPeriodLabel } from './shared/limits.js';
 import {
   getKigaliDateInfo,
   getKigaliPeriodBounds,
@@ -44,11 +59,28 @@ import type {
   ExpenseDTO,
   ExpenseSummaryDTO,
   GlobalSyncState,
+  LimitPeriod,
   PendingExpenseRecord,
+  SpendingLimitDTO,
+  WalletResponseDTO,
 } from './shared/types.js';
 
 type AuthState = 'checking' | 'locked' | 'authenticated';
-type ActiveTab = 'home' | 'history';
+type ActiveTab = 'home' | 'wallet' | 'history';
+
+const EMPTY_WALLET: WalletResponseDTO = {
+  summary: {
+    settledBalance: 0,
+    availableBalance: 0,
+    todayDailyLimit: null,
+    todaySpent: 0,
+    todayRemaining: 0,
+    todayOverspend: 0,
+    todayWalletUsed: 0,
+    activeLimitLabel: null,
+  },
+  transactions: [],
+};
 
 function computeLocalSummary(items: ExpenseDTO[]): ExpenseSummaryDTO {
   const count = items.length;
@@ -103,6 +135,8 @@ export default function App() {
   }>({ fromDate: todayKigali, toDate: todayKigali });
 
   const [pendingExpenses, setPendingExpenses] = useState<PendingExpenseRecord[]>([]);
+  const [limits, setLimits] = useState<SpendingLimitDTO[]>([]);
+  const [wallet, setWallet] = useState<WalletResponseDTO>(EMPTY_WALLET);
   const [isLoadingExpenses, setIsLoadingExpenses] = useState<boolean>(false);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -130,6 +164,44 @@ export default function App() {
       return items;
     } catch {
       return [];
+    }
+  }, []);
+
+  const loadLimitsFromServer = useCallback(async () => {
+    try {
+      const res = await fetchLimits();
+      setLimits(res.limits);
+      await replaceCachedLimits(res.limits);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        await setOfflineUnlockHint(null);
+        setAuthState('locked');
+        return;
+      }
+      if (err instanceof ApiError && err.isNetworkError) {
+        const cached = await getCachedLimits();
+        setLimits(cached);
+      }
+    }
+  }, []);
+
+  const loadWalletFromServer = useCallback(async () => {
+    try {
+      const res = await fetchWallet();
+      setWallet(res);
+      await saveCachedWallet(res);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        await setOfflineUnlockHint(null);
+        setAuthState('locked');
+        return;
+      }
+      if (err instanceof ApiError && err.isNetworkError) {
+        const cached = await getCachedWallet();
+        if (cached) {
+          setWallet(cached);
+        }
+      }
     }
   }, []);
 
@@ -234,13 +306,26 @@ export default function App() {
 
       await loadPendingFromDb();
       if (syncedAny) {
-        await loadExpensesForPeriod(period, customFrom, customTo);
+        await Promise.all([
+          loadExpensesForPeriod(period, customFrom, customTo),
+          loadLimitsFromServer(),
+          loadWalletFromServer(),
+        ]);
       }
     } finally {
       syncInFlightRef.current = false;
       setIsSyncing(false);
     }
-  }, [authState, customFrom, customTo, loadExpensesForPeriod, loadPendingFromDb, period]);
+  }, [
+    authState,
+    customFrom,
+    customTo,
+    loadExpensesForPeriod,
+    loadLimitsFromServer,
+    loadPendingFromDb,
+    loadWalletFromServer,
+    period,
+  ]);
 
   // Initial session check
   useEffect(() => {
@@ -291,6 +376,12 @@ export default function App() {
     if (authState !== 'authenticated') return;
     void loadExpensesForPeriod(period, customFrom, customTo);
   }, [authState, period, customFrom, customTo, loadExpensesForPeriod]);
+
+  // Load spending limits and wallet on authentication
+  useEffect(() => {
+    if (authState !== 'authenticated') return;
+    void Promise.all([loadLimitsFromServer(), loadWalletFromServer()]);
+  }, [authState, loadLimitsFromServer, loadWalletFromServer]);
 
   // Trigger sync when authenticated and online
   useEffect(() => {
@@ -344,6 +435,8 @@ export default function App() {
     }
     await clearAllOfflineData();
     setExpenses([]);
+    setLimits([]);
+    setWallet(EMPTY_WALLET);
     setSummary({ totalAmount: 0, count: 0, averageAmount: 0 });
     setAuthState('locked');
   }
@@ -372,7 +465,11 @@ export default function App() {
     try {
       const result = await createExpense({ id, amount, reason });
       await mergeCachedExpenses([result.expense]);
-      await loadExpensesForPeriod(period, customFrom, customTo);
+      await Promise.all([
+        loadExpensesForPeriod(period, customFrom, customTo),
+        loadLimitsFromServer(),
+        loadWalletFromServer(),
+      ]);
       return { mode: 'synced', amount: result.expense.amount };
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -417,11 +514,44 @@ export default function App() {
       setSummary(computeLocalSummary(next));
       return next;
     });
+    void Promise.all([loadLimitsFromServer(), loadWalletFromServer()]);
   }
 
   async function handleDeletePending(id: string) {
     await removePendingExpense(id);
     await loadPendingFromDb();
+  }
+
+  async function handleSaveLimit(payload: {
+    id?: string;
+    period: LimitPeriod;
+    amountLimit: number;
+    warningPercent: number;
+    fromDate?: string | null;
+    toDate?: string | null;
+  }) {
+    await saveLimit(payload);
+    await Promise.all([loadLimitsFromServer(), loadWalletFromServer()]);
+  }
+
+  async function handleDeleteLimit(id: string) {
+    await deleteLimit(id);
+    await Promise.all([loadLimitsFromServer(), loadWalletFromServer()]);
+  }
+
+  async function handleWalletTransaction(payload: {
+    type: 'deposit' | 'withdraw';
+    amount: number;
+    note?: string;
+  }) {
+    const updated = await createWalletTransaction(payload);
+    setWallet(updated);
+    await saveCachedWallet(updated);
+  }
+
+  async function handleDeleteWalletTransaction(id: string) {
+    await deleteWalletTransaction(id);
+    await loadWalletFromServer();
   }
 
   // Filter pending expenses for the currently selected Africa/Kigali period
@@ -442,6 +572,118 @@ export default function App() {
       count: filteredPending.length,
     };
   }, [filteredPending]);
+
+  // Sum today's pending offline expenses (Africa/Kigali)
+  const pendingTodayAmount = useMemo(() => {
+    const todayBounds = getKigaliPeriodBounds('today');
+    let cents = 0;
+    for (const p of pendingExpenses) {
+      if (
+        isWithinBounds(
+          p.createdAtLocal,
+          todayBounds.start,
+          todayBounds.endExclusive
+        )
+      ) {
+        cents += Math.round(p.amount * 100);
+      }
+    }
+    return cents / 100;
+  }, [pendingExpenses]);
+
+  // Include local pending offline expenses in active limit evaluation
+  const effectiveLimits = useMemo(() => {
+    return limits.map((limit) => {
+      const start = new Date(limit.periodStartIso);
+      const end = new Date(limit.periodEndExclusiveIso);
+      let pendingCents = 0;
+      for (const p of pendingExpenses) {
+        if (isWithinBounds(p.createdAtLocal, start, end)) {
+          pendingCents += Math.round(p.amount * 100);
+        }
+      }
+      if (pendingCents === 0 && pendingTodayAmount === 0) {
+        return limit;
+      }
+      const combinedSpent = limit.spentAmount + pendingCents / 100;
+      const evaluated = evaluateLimitStatus(
+        combinedSpent,
+        limit.amountLimit,
+        limit.warningPercent
+      );
+      const updatedTodaySpent =
+        Math.round((limit.breakdown.todaySpent + pendingTodayAmount) * 100) / 100;
+      const updatedTodayRemaining = Math.max(
+        0,
+        Math.round(
+          (limit.breakdown.dailyAllowance - updatedTodaySpent) * 100
+        ) / 100
+      );
+      const updatedTodayOverspend = Math.max(
+        0,
+        Math.round(
+          (updatedTodaySpent - limit.breakdown.dailyAllowance) * 100
+        ) / 100
+      );
+
+      return {
+        ...limit,
+        spentAmount: evaluated.spentAmount,
+        remainingAmount: evaluated.remainingAmount,
+        percentUsed: evaluated.percentUsed,
+        status: evaluated.status,
+        breakdown: {
+          ...limit.breakdown,
+          todaySpent: updatedTodaySpent,
+          todayRemaining: updatedTodayRemaining,
+          todayOverspend: updatedTodayOverspend,
+        },
+      };
+    });
+  }, [limits, pendingExpenses, pendingTodayAmount]);
+
+  const effectiveWallet = useMemo(() => {
+    if (pendingTodayAmount <= 0 || wallet.summary.todayDailyLimit === null) {
+      return wallet;
+    }
+    const todaySpent =
+      Math.round((wallet.summary.todaySpent + pendingTodayAmount) * 100) / 100;
+    const dailyLimit = wallet.summary.todayDailyLimit;
+    const todayRemaining = Math.max(
+      0,
+      Math.round((dailyLimit - todaySpent) * 100) / 100
+    );
+    const todayOverspend = Math.max(
+      0,
+      Math.round((todaySpent - dailyLimit) * 100) / 100
+    );
+    const settled = wallet.summary.settledBalance;
+    const todayWalletUsed = Math.min(settled, todayOverspend);
+    const availableBalance = Math.max(
+      0,
+      Math.round((settled - todayWalletUsed) * 100) / 100
+    );
+
+    return {
+      ...wallet,
+      summary: {
+        ...wallet.summary,
+        todaySpent,
+        todayRemaining,
+        todayOverspend,
+        todayWalletUsed,
+        availableBalance,
+      },
+    };
+  }, [pendingTodayAmount, wallet]);
+
+  const activeAlerts = useMemo(
+    () =>
+      effectiveLimits.filter(
+        (l) => l.status === 'warning' || l.status === 'exceeded'
+      ),
+    [effectiveLimits]
+  );
 
   const globalSyncState: GlobalSyncState = useMemo(() => {
     if (isSyncing) return 'syncing';
@@ -532,39 +774,56 @@ export default function App() {
 
         {/* Desktop tab bar */}
         <div className="mx-auto hidden max-w-2xl px-4 pb-2.5 sm:block">
-          <nav aria-label="Main navigation" className="flex gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab('home');
-                setAutoFocusCounter((c) => c + 1);
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-sm font-semibold ${
-                activeTab === 'home'
-                  ? 'bg-green-50 text-green-700 dark:bg-green-950/60 dark:text-green-300'
-                  : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
-              }`}
-            >
-              <Home className="h-4 w-4" />
-              Home
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('history')}
-              className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-sm font-semibold ${
-                activeTab === 'history'
-                  ? 'bg-green-50 text-green-700 dark:bg-green-950/60 dark:text-green-300'
-                  : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
-              }`}
-            >
-              <History className="h-4 w-4" />
-              History
-              {filteredPending.length + expenses.length > 0 && (
-                <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-xs text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                  {filteredPending.length + expenses.length}
+          <nav aria-label="Main navigation" className="flex items-center justify-between gap-2">
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('home');
+                  setAutoFocusCounter((c) => c + 1);
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-sm font-semibold ${
+                  activeTab === 'home'
+                    ? 'bg-green-50 text-green-700 dark:bg-green-950/60 dark:text-green-300'
+                    : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Home className="h-4 w-4" />
+                Home
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('wallet')}
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-sm font-semibold ${
+                  activeTab === 'wallet'
+                    ? 'bg-green-50 text-green-700 dark:bg-green-950/60 dark:text-green-300'
+                    : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Wallet className="h-4 w-4" />
+                Wallet
+                <span className="rounded-full bg-green-100 px-2 py-0.5 text-xs font-bold text-green-800 dark:bg-green-900/50 dark:text-green-200">
+                  {formatRwf(effectiveWallet.summary.availableBalance)}
                 </span>
-              )}
-            </button>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('history')}
+                className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-sm font-semibold ${
+                  activeTab === 'history'
+                    ? 'bg-green-50 text-green-700 dark:bg-green-950/60 dark:text-green-300'
+                    : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800'
+                }`}
+              >
+                <History className="h-4 w-4" />
+                History
+                {filteredPending.length + expenses.length > 0 && (
+                  <span className="rounded-full bg-slate-200/80 px-2 py-0.5 text-xs text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                    {filteredPending.length + expenses.length}
+                  </span>
+                )}
+              </button>
+            </div>
           </nav>
         </div>
       </header>
@@ -582,9 +841,81 @@ export default function App() {
 
         {activeTab === 'home' ? (
           <>
+            {activeAlerts.map((alert) => {
+              const label = getLimitPeriodLabel(
+                alert.period,
+                alert.fromDate,
+                alert.toDate
+              );
+              const overAmount = Math.max(
+                0,
+                Math.round((alert.spentAmount - alert.amountLimit) * 100) / 100
+              );
+              const isExceeded = alert.status === 'exceeded';
+              return (
+                <div
+                  key={`alert-${alert.id}`}
+                  role="alert"
+                  className={`flex items-start gap-3 rounded-2xl border px-4 py-3 text-sm font-medium shadow-xs ${
+                    isExceeded
+                      ? 'border-red-200 bg-red-50 text-red-800 dark:border-red-900/50 dark:bg-red-950/50 dark:text-red-200'
+                      : 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/50 dark:text-amber-200'
+                  }`}
+                >
+                  <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
+                  <div>
+                    <p className="font-bold">
+                      {isExceeded
+                        ? `${label} Exceeded!`
+                        : `Approaching ${label} (${alert.percentUsed}%)`}
+                    </p>
+                    <p className="mt-0.5 text-xs opacity-90">
+                      {isExceeded
+                        ? `You have spent ${formatRwf(alert.spentAmount)} (${formatRwf(overAmount)} over your ${formatRwf(alert.amountLimit)} limit).`
+                        : `You have spent ${formatRwf(alert.spentAmount)} of ${formatRwf(alert.amountLimit)} — only ${formatRwf(alert.remainingAmount)} left.`}
+                    </p>
+                  </div>
+                </div>
+              );
+            })}
+
+            {/* Quick Wallet Balance strip on Home */}
+            <button
+              type="button"
+              onClick={() => setActiveTab('wallet')}
+              className="flex w-full items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 text-left shadow-xs hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:hover:bg-slate-800/70"
+            >
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-green-50 text-green-600 dark:bg-green-950/60 dark:text-green-400">
+                  <Wallet className="h-4 w-4" />
+                </div>
+                <div>
+                  <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    Wallet Balance
+                  </p>
+                  {effectiveWallet.summary.todayDailyLimit !== null && (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {effectiveWallet.summary.todayRemaining > 0
+                        ? `${formatRwf(effectiveWallet.summary.todayRemaining)} left today`
+                        : effectiveWallet.summary.todayOverspend > 0
+                          ? `${formatRwf(effectiveWallet.summary.todayOverspend)} over today's allowance`
+                          : 'Daily allowance reached'}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <span className="text-base font-bold text-green-700 dark:text-green-400">
+                {formatRwf(effectiveWallet.summary.availableBalance)}
+              </span>
+            </button>
+
             {/* Prioritize Total Spending & Quick Expense Entry above everything else */}
             <QuickExpenseForm
               onSaveExpense={handleSaveExpense}
+              activeLimits={effectiveLimits}
+              walletDailyAllowance={effectiveWallet.summary.todayDailyLimit}
+              walletTodaySpent={effectiveWallet.summary.todaySpent}
+              walletAvailableBalance={effectiveWallet.summary.availableBalance}
               autoFocusTrigger={autoFocusCounter}
             />
 
@@ -607,6 +938,13 @@ export default function App() {
               pendingTotalAmount={pendingTotalsForPeriod.totalAmount}
               pendingCount={pendingTotalsForPeriod.count}
               isLoading={isLoadingExpenses}
+            />
+
+            <SpendingLimitsCard
+              limits={effectiveLimits}
+              isOnline={isOnline}
+              onSaveLimit={handleSaveLimit}
+              onDeleteLimit={handleDeleteLimit}
             />
 
             <section aria-label="Recent expenses" className="space-y-3">
@@ -636,6 +974,23 @@ export default function App() {
                 onViewAllClick={() => setActiveTab('history')}
               />
             </section>
+          </>
+        ) : activeTab === 'wallet' ? (
+          <>
+            <WalletSection
+              summary={effectiveWallet.summary}
+              transactions={effectiveWallet.transactions}
+              isOnline={isOnline}
+              onCreateTransaction={handleWalletTransaction}
+              onDeleteTransaction={handleDeleteWalletTransaction}
+            />
+
+            <SpendingLimitsCard
+              limits={effectiveLimits}
+              isOnline={isOnline}
+              onSaveLimit={handleSaveLimit}
+              onDeleteLimit={handleDeleteLimit}
+            />
           </>
         ) : (
           <>
@@ -688,7 +1043,7 @@ export default function App() {
         aria-label="Mobile navigation"
         className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md sm:hidden dark:border-slate-800 dark:bg-slate-900/95"
       >
-        <div className="mx-auto grid max-w-md grid-cols-2">
+        <div className="mx-auto grid max-w-md grid-cols-3">
           <button
             type="button"
             onClick={() => {
@@ -703,6 +1058,19 @@ export default function App() {
           >
             <Home className="h-5 w-5" />
             <span>Home</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('wallet')}
+            className={`flex flex-col items-center justify-center gap-1 py-2.5 text-xs font-semibold ${
+              activeTab === 'wallet'
+                ? 'text-green-600 dark:text-green-400'
+                : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            <Wallet className="h-5 w-5" />
+            <span>Wallet</span>
           </button>
 
           <button

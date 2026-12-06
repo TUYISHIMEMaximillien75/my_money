@@ -29,6 +29,14 @@ function localApiDevPlugin(): Plugin {
           modulePath = '/api/expenses.ts';
         } else if (/^\/api\/expenses\/[^/]+$/.test(pathname)) {
           modulePath = '/api/expenses/[id].ts';
+        } else if (pathname === '/api/limits') {
+          modulePath = '/api/limits.ts';
+        } else if (/^\/api\/limits\/[^/]+$/.test(pathname)) {
+          modulePath = '/api/limits/[id].ts';
+        } else if (pathname === '/api/wallet') {
+          modulePath = '/api/wallet.ts';
+        } else if (/^\/api\/wallet\/[^/]+$/.test(pathname)) {
+          modulePath = '/api/wallet/[id].ts';
         }
 
         if (!modulePath) {

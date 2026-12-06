@@ -1,5 +1,12 @@
 import type { FilterPeriod } from '../shared/timezone.js';
-import type { ExpenseDTO, ExpensesResponseDTO } from '../shared/types.js';
+import type {
+  ExpenseDTO,
+  ExpensesResponseDTO,
+  LimitPeriod,
+  LimitsResponseDTO,
+  SpendingLimitDTO,
+  WalletResponseDTO,
+} from '../shared/types.js';
 
 export class ApiError extends Error {
   readonly status: number;
@@ -135,6 +142,69 @@ export async function createExpense(payload: {
 export async function deleteExpense(id: string): Promise<{ deleted: boolean; id: string }> {
   return requestJson<{ deleted: boolean; id: string }>(
     `/api/expenses/${encodeURIComponent(id)}`,
+    {
+      method: 'DELETE',
+    },
+    true
+  );
+}
+
+export async function fetchLimits(): Promise<LimitsResponseDTO> {
+  return requestJson<LimitsResponseDTO>('/api/limits');
+}
+
+export async function saveLimit(payload: {
+  id?: string;
+  period: LimitPeriod;
+  amountLimit: number;
+  warningPercent: number;
+  fromDate?: string | null;
+  toDate?: string | null;
+}): Promise<{ limit: SpendingLimitDTO }> {
+  return requestJson<{ limit: SpendingLimitDTO }>(
+    '/api/limits',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    true
+  );
+}
+
+export async function deleteLimit(id: string): Promise<{ deleted: boolean; id: string }> {
+  return requestJson<{ deleted: boolean; id: string }>(
+    `/api/limits/${encodeURIComponent(id)}`,
+    {
+      method: 'DELETE',
+    },
+    true
+  );
+}
+
+export async function fetchWallet(): Promise<WalletResponseDTO> {
+  return requestJson<WalletResponseDTO>('/api/wallet');
+}
+
+export async function createWalletTransaction(payload: {
+  type: 'deposit' | 'withdraw';
+  amount: number;
+  note?: string;
+}): Promise<WalletResponseDTO> {
+  return requestJson<WalletResponseDTO>(
+    '/api/wallet',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    true
+  );
+}
+
+export async function deleteWalletTransaction(
+  id: string
+): Promise<{ deleted: boolean; id: string }> {
+  return requestJson<{ deleted: boolean; id: string }>(
+    `/api/wallet/${encodeURIComponent(id)}`,
     {
       method: 'DELETE',
     },

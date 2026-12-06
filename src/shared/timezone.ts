@@ -43,6 +43,20 @@ export function shiftDateStr(dateStr: string, deltaDays: number): string {
   return `${year}-${month}-${day}`;
 }
 
+export function daysBetweenInclusive(fromDate: string, toDate: string): number {
+  const [fy, fm, fd] = fromDate.split('-').map(Number);
+  const [ty, tm, td] = toDate.split('-').map(Number);
+  const fromUtc = Date.UTC(fy, fm - 1, fd);
+  const toUtc = Date.UTC(ty, tm - 1, td);
+  return Math.max(1, Math.round((toUtc - fromUtc) / 86_400_000) + 1);
+}
+
+export function getIsoWeekday(dateStr: string): number {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const day = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+  return day === 0 ? 7 : day; // Mon=1..Sun=7
+}
+
 export function getKigaliDateInfo(now: Date = new Date()): {
   dateStr: string;
   daysSinceMonday: number;

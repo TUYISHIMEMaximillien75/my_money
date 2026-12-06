@@ -1,9 +1,16 @@
-import type { ExpenseDTO, PendingExpenseRecord } from '../shared/types.js';
+import type {
+  ExpenseDTO,
+  PendingExpenseRecord,
+  SpendingLimitDTO,
+  WalletResponseDTO,
+} from '../shared/types.js';
 
 const DB_NAME = 'my_money_offline_db';
-const DB_VERSION = 1;
+const DB_VERSION = 3;
 const STORE_PENDING = 'pending_expenses';
 const STORE_CACHED = 'cached_expenses';
+const STORE_LIMITS = 'cached_limits';
+const STORE_WALLET = 'cached_wallet';
 const STORE_META = 'meta';
 
 let dbPromise: Promise<IDBDatabase> | null = null;
@@ -23,6 +30,12 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(STORE_CACHED)) {
         db.createObjectStore(STORE_CACHED, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_LIMITS)) {
+        db.createObjectStore(STORE_LIMITS, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STORE_WALLET)) {
+        db.createObjectStore(STORE_WALLET, { keyPath: 'key' });
       }
       if (!db.objectStoreNames.contains(STORE_META)) {
         db.createObjectStore(STORE_META, { keyPath: 'key' });
@@ -148,10 +161,48 @@ export async function hasValidOfflineUnlockHint(): Promise<boolean> {
   }
 }
 
+export async function replaceCachedLimits(items: SpendingLimitDTO[]): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction(STORE_LIMITS, 'readwrite');
+  const store = tx.objectStore(STORE_LIMITS);
+  store.clear();
+  for (const item of items) {
+    store.put(item);
+  }
+  await promisifyTx(tx);
+}
+
+export async function getCachedLimits(): Promise<SpendingLimitDTO[]> {
+  const db = await openDb();
+  const tx = db.transaction(STORE_LIMITS, 'readonly');
+  return promisifyRequest<SpendingLimitDTO[]>(tx.objectStore(STORE_LIMITS).getAll());
+}
+
+export async function saveCachedWallet(wallet: WalletResponseDTO): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction(STORE_WALLET, 'readwrite');
+  tx.objectStore(STORE_WALLET).put({ key: 'snapshot', data: wallet });
+  await promisifyTx(tx);
+}
+
+export async function getCachedWallet(): Promise<WalletResponseDTO | null> {
+  const db = await openDb();
+  const tx = db.transaction(STORE_WALLET, 'readonly');
+  const row = await promisifyRequest<
+    { key: string; data: WalletResponseDTO } | undefined
+  >(tx.objectStore(STORE_WALLET).get('snapshot'));
+  return row?.data ?? null;
+}
+
 export async function clearAllOfflineData(): Promise<void> {
   const db = await openDb();
-  const tx = db.transaction([STORE_CACHED, STORE_META], 'readwrite');
+  const tx = db.transaction(
+    [STORE_CACHED, STORE_LIMITS, STORE_WALLET, STORE_META],
+    'readwrite'
+  );
   tx.objectStore(STORE_CACHED).clear();
+  tx.objectStore(STORE_LIMITS).clear();
+  tx.objectStore(STORE_WALLET).clear();
   tx.objectStore(STORE_META).clear();
   await promisifyTx(tx);
 }
